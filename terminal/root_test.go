@@ -7,6 +7,7 @@ import (
 	"github.com/unaquatic/fluid/buffer"
 	"github.com/unaquatic/fluid/layout"
 	"github.com/unaquatic/fluid/render"
+	"github.com/unaquatic/fluid/widget"
 )
 
 func TestRootRenderable_Creation(t *testing.T) {
@@ -201,5 +202,78 @@ func TestRootRenderable_HitGridRebuilt(t *testing.T) {
 	id := hitGrid.Check(child.X(), child.Y())
 	if id == 0 {
 		t.Error("expected child to be registered in hit grid after render")
+	}
+}
+
+// TestSyncPositions_LayoutAlone checks that an inline frame resolves every
+// visible renderable where layout put it after a change that moves
+// renderables without marking any for repainting.
+func TestSyncPositions_LayoutAlone(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(r *Renderer, b, inner *widget.Box)
+	}{
+		{
+			name:   "root width",
+			change: func(r *Renderer, _, _ *widget.Box) { r.processResize(30, testTermHeight) },
+		},
+		{
+			name: "height set on a layout node",
+			change: func(_ *Renderer, b, _ *widget.Box) {
+				b.LayoutNode().Height = layout.Points(5)
+				b.LayoutNode().MarkDirty()
+			},
+		},
+		{
+			name:   "row removed",
+			change: func(r *Renderer, b, _ *widget.Box) { r.root.Remove(b.ID()) },
+		},
+		{
+			name: "height set on a layout node in a box of fixed height",
+			change: func(_ *Renderer, _, inner *widget.Box) {
+				inner.LayoutNode().Height = layout.Points(4)
+				inner.LayoutNode().MarkDirty()
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, _ := newInlineTestRenderer()
+			row := func(id string, rows int) *widget.Box {
+				return widget.NewBox(widget.BoxWithID(id), widget.BoxWithLayout(
+					layout.WithHeight(layout.Points(rows)), layout.WithFlexShrink(0)))
+			}
+			b, inner := row("b", 2), row("inner", 2)
+			// The box keeps its rows whatever inner takes, so that a change
+			// to inner moves the row under it alone.
+			fixed := widget.NewBox(widget.BoxWithID("fixed"),
+				widget.BoxWithLayout(layout.WithHeight(layout.Points(10)), layout.WithFlexShrink(0),
+					layout.WithFlexDirection(layout.DirectionColumn)),
+				widget.Children(inner, row("under", 2)))
+			for _, child := range []render.Renderable{row("a", 2), b, row("c", 2), fixed} {
+				r.root.Add(child)
+			}
+			r.renderInlineFrame()
+
+			tt.change(r, b, inner)
+			r.renderInlineFrame()
+
+			var check func(n render.Renderable)
+			check = func(n render.Renderable) {
+				if n.IsDestroyed() || !n.Visible() {
+					return
+				}
+				c := n.LayoutNode().Computed
+				if got, want := n.Rect(), (buffer.Rect{X: c.X, Y: c.Y, Width: c.Width, Height: c.Height}); got != want {
+					t.Errorf("%s is at %v, laid out at %v", n.ID(), got, want)
+				}
+				for _, child := range n.ChildrenRaw() {
+					check(child)
+				}
+			}
+			for _, child := range r.root.ChildrenRaw() {
+				check(child)
+			}
+		})
 	}
 }
