@@ -135,6 +135,13 @@ type Node struct {
 
 	// Layout state.
 	dirty bool
+	// touched records that n or a descendant was marked dirty since the scene
+	// last resolved n, as Touched reports. Layout leaves it set, so that the
+	// scene finds what layout may have moved.
+	touched bool
+	// synced is Computed as the scene last resolved it, as MarkSynced records
+	// it.
+	synced ComputedLayout
 	// Cache holds the inputs used to skip an unchanged subtree.
 	Cache Cache
 }
@@ -175,7 +182,8 @@ func NewNode() *Node {
 		Left:     Undefined(),
 		Overflow: OverflowVisible,
 
-		dirty: true,
+		dirty:   true,
+		touched: true,
 	}
 }
 
@@ -225,11 +233,13 @@ func (n *Node) ChildCount() int {
 	return len(n.Children)
 }
 
-// MarkDirty marks n and every ancestor for layout recomputation.
+// MarkDirty marks n and every ancestor for layout recomputation, and as
+// touched until the scene resolves them, as Touched reports.
 func (n *Node) MarkDirty() {
 	// Walk the full chain because a skipped Gone node can outlive a clean ancestor.
 	for node := n; node != nil; node = node.Parent {
 		node.dirty = true
+		node.touched = true
 	}
 }
 
@@ -237,6 +247,24 @@ func (n *Node) MarkDirty() {
 func (n *Node) IsDirty() bool {
 	return n.dirty
 }
+
+// Touched reports whether n or a descendant was marked dirty since MarkSynced
+// last recorded n, whether or not layout has run since. A change to a node,
+// such as a child removed or a size set on it, touches every ancestor of it,
+// so the scene can follow touched nodes down to every node that layout may
+// have moved.
+func (n *Node) Touched() bool { return n.touched }
+
+// MarkSynced records Computed as the scene resolved it, as Relaid compares
+// it, and clears Touched.
+func (n *Node) MarkSynced() {
+	n.synced = n.Computed
+	n.touched = false
+}
+
+// Relaid reports whether layout moved or resized n since MarkSynced last
+// recorded it.
+func (n *Node) Relaid() bool { return n.Computed != n.synced }
 
 // ShiftDescendantPositions moves every descendant's absolute position and
 // cached parent position by (dx, dy). It preserves internal layout when a

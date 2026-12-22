@@ -105,8 +105,12 @@ func (r *RootRenderable) PrepareLayout(deltaTime time.Duration) FrameStats {
 // It skips only subtrees whose geometry cannot have changed: in a container
 // that stayed in place and lays out its children from the start of its main
 // axis, the unchanged children before the first changed one, since a change
-// cannot move the children before it. It also does not descend into hidden or
-// destroyed renderables, or below a renderable that a clipping container hides.
+// cannot move the children before it. A child is unchanged when nothing in it
+// was marked for repainting and, in a container that layout touched, as a
+// resize, a child removed or a change to a layout node alone touches it, when
+// layout neither touched nor moved the child either. It also does not descend
+// into hidden or destroyed renderables, or below a renderable that a clipping
+// container hides.
 func (r *RootRenderable) SyncPositions(deltaTime time.Duration) FrameStats {
 	t0 := time.Now()
 	nodeCount := 0
@@ -176,6 +180,13 @@ func (r *RootRenderable) collectDamage(node render.Renderable, scissor *buffer.R
 // frame, which is what traversal must descend for.
 func changedBelow(node render.Renderable) bool {
 	return node.IsDirty() || node.ChildDirty()
+}
+
+// relaid reports whether layout may have moved or resized n, a child of a
+// container that layout touched, since the scene last resolved it: whether n
+// or a descendant was marked dirty, or layout moved or resized n.
+func relaid(n *layout.Node) bool {
+	return n.Touched() || n.Relaid()
 }
 
 // stacksFromStart reports whether n places its children from the start of the
@@ -277,6 +288,8 @@ func (r *RootRenderable) syncPositionsRecursive(node render.Renderable, deltaTim
 // the same cullRect, so the command pass discards that subtree too.
 func (r *RootRenderable) syncPositionsWithClip(node render.Renderable, deltaTime time.Duration, parentTX, parentTY int, clip *buffer.Rect, nodeCount *int) {
 	if node.IsDestroyed() || !node.Visible() {
+		// Showing it again marks it for repainting, which resolves it anew.
+		node.LayoutNode().MarkSynced()
 		return
 	}
 
@@ -289,6 +302,16 @@ func (r *RootRenderable) syncPositionsWithClip(node render.Renderable, deltaTime
 	// A node that moved or resized carries every descendant with it, so none of
 	// them can keep the geometry of the previous frame.
 	moved := node.Rect() != prev
+
+	// Only a container that layout touched can hold a child that layout moved
+	// without marking it: a resize, a child removed or a change to a layout node
+	// alone touches every ancestor of what it changed, but marks nothing for
+	// repainting. The node is resolved now. One outside the clip leaves its
+	// subtree as it is; it comes back into view only by moving, or as the clip
+	// grows, which moves the clip's container, and either resolves the whole
+	// subtree.
+	touched := node.LayoutNode().Touched()
+	node.LayoutNode().MarkSynced()
 
 	// Do not run post-layout hooks or descend when the node is outside the clip.
 	if excludes(clip, node.Rect()) {
@@ -311,8 +334,9 @@ func (r *RootRenderable) syncPositionsWithClip(node render.Renderable, deltaTime
 	stacked := !moved && stacksFromStart(node.LayoutNode())
 	for _, child := range node.ChildrenRaw() {
 		// A clean child of a container that stayed put holds the geometry of
-		// the previous frame, and so does its subtree.
-		if stacked && !changedBelow(child) {
+		// the previous frame, and so does its subtree, unless layout touched
+		// the container and so may have moved the child unmarked.
+		if stacked && !changedBelow(child) && !(touched && relaid(child.LayoutNode())) {
 			continue
 		}
 		stacked = false
