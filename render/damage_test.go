@@ -2,17 +2,17 @@ package render
 
 import (
 	"testing"
+	"time"
 
 	"github.com/unaquatic/fluid/buffer"
 )
 
-// paintedAt returns a renderable that has been painted at the given geometry,
-// leaving it clean.
+// paintedAt returns a renderable that the last frame shows at the given
+// geometry, unchanged since.
 func paintedAt(x, y, w, h int) *BaseRenderable {
 	r := NewBaseRenderable()
 	r.SetBounds(x, y, w, h)
-	r.paintRect = r.Rect()
-	r.dirty = false
+	r.Settle(true)
 	return r
 }
 
@@ -92,58 +92,101 @@ func TestDamageAfterLayoutMove(t *testing.T) {
 	}
 }
 
-func TestClearDamage(t *testing.T) {
-	t.Run("hidden forgets its region", func(t *testing.T) {
-		r := paintedAt(2, 3, 10, 4)
-		r.SetVisible(false)
-
-		r.ClearDamage()
-
-		if got := r.Damage(); !got.IsEmpty() {
-			t.Errorf("damage is %+v, want empty after the region was repainted", got)
+// TestSettle checks that settling leaves a renderable unchanged whether or not
+// the frame shows it.
+func TestSettle(t *testing.T) {
+	moveTo := func(rect buffer.Rect) func(*BaseRenderable) {
+		return func(r *BaseRenderable) {
+			r.SetBounds(rect.X, rect.Y, rect.Width, rect.Height)
+			r.MarkDirty()
 		}
-	})
+	}
+	for _, tt := range []struct {
+		name   string
+		change func(*BaseRenderable)
+		shown  bool
+	}{
+		{name: "repainted", change: (*BaseRenderable).MarkDirty, shown: true},
+		{name: "moved", change: moveTo(buffer.Rect{X: 2, Y: 9, Width: 10, Height: 4}), shown: true},
+		{name: "emptied", change: moveTo(buffer.Rect{X: 2, Y: 3, Width: 10}), shown: true},
+		{name: "clipped away", change: moveTo(buffer.Rect{X: 2, Y: 90, Width: 10, Height: 4})},
+		{name: "hidden", change: func(r *BaseRenderable) { r.SetGone(true) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := paintedAt(2, 3, 10, 4)
+			tt.change(r)
+			if r.Damage().IsEmpty() {
+				t.Fatal("the change damages nothing")
+			}
 
-	t.Run("hidden is clean once its region is reported", func(t *testing.T) {
-		r := paintedAt(2, 3, 10, 4)
-		r.SetGone(true)
+			r.Settle(tt.shown)
 
-		r.ClearDamage()
-
-		if r.IsDirty() {
-			t.Error("a hidden renderable, which never paints, stayed dirty")
-		}
-		r.SetGone(false)
-		if !r.IsDirty() {
-			t.Error("showing a renderable again left it clean")
-		}
-	})
-
-	t.Run("visible keeps its region", func(t *testing.T) {
-		r := paintedAt(2, 3, 10, 4)
-		r.dirty = true
-
-		r.ClearDamage()
-
-		if r.Damage().IsEmpty() {
-			t.Error("a visible renderable must stay damaged until it is painted")
-		}
-	})
+			if got := r.Damage(); !got.IsEmpty() {
+				t.Errorf("damage is %+v, want none", got)
+			}
+			if r.IsDirty() || r.ChildDirty() {
+				t.Errorf("dirty = %v, child dirty = %v, want neither", r.IsDirty(), r.ChildDirty())
+			}
+		})
+	}
 }
 
-func TestRenderClearsDamage(t *testing.T) {
-	r := NewBaseRenderable()
-	r.SetHost(&mockHost{})
-	r.SetBounds(1, 1, 4, 2)
-	r.RequestRender()
+// TestSettleHiddenForgetsDescendants checks that a descendant of a renderable
+// the frame did not show damages only where it is once it is shown again.
+func TestSettleHiddenForgetsDescendants(t *testing.T) {
+	r, child := paintedAt(2, 3, 10, 4), paintedAt(2, 3, 10, 1)
+	r.Add(child)
+	child.Settle(true)
 
-	if r.Damage().IsEmpty() {
-		t.Fatal("expected RequestRender to damage the renderable")
+	r.Settle(false)
+	child.SetBounds(2, 20, 10, 1)
+
+	if got, want := child.Damage(), child.Rect(); got != want {
+		t.Errorf("damage is %+v, want %+v", got, want)
 	}
+}
+
+// TestRenderKeepsRequests checks that a repaint requested while a renderable
+// draws is kept for the next frame.
+func TestRenderKeepsRequests(t *testing.T) {
+	r := paintedAt(1, 1, 4, 2)
+	r.RenderAfterHook = func(*buffer.Buffer, time.Duration) { r.RequestRender() }
 
 	r.Render(buffer.New(10, 10), 0)
 
-	if got := r.Damage(); !got.IsEmpty() {
-		t.Errorf("damage is %+v, want empty after painting", got)
+	if got, want := r.Damage(), r.Rect(); got != want {
+		t.Errorf("damage is %+v, want %+v", got, want)
+	}
+}
+
+// TestOffsetsMarkWhatTheyMove checks that setting an offset marks the child it
+// moves for repainting, and only when the offset changes.
+func TestOffsetsMarkWhatTheyMove(t *testing.T) {
+	r, child := paintedAt(0, 0, 10, 4), paintedAt(0, 0, 10, 1)
+	r.Add(child)
+	for _, tt := range []struct {
+		name string
+		set  func(int)
+	}{
+		{name: "translate x", set: r.SetTranslateX},
+		{name: "translate y", set: r.SetTranslateY},
+		{name: "sticky x", set: child.SetStickyOffsetX},
+		{name: "sticky y", set: child.SetStickyOffsetY},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, step := range []struct {
+				offset int
+				marked bool
+			}{{0, false}, {2, true}, {2, false}, {0, true}} {
+				r.Settle(true)
+				child.Settle(true)
+
+				tt.set(step.offset)
+
+				if got := child.IsDirty() && r.ChildDirty(); got != step.marked {
+					t.Errorf("offset %d: child marked = %v, want %v", step.offset, got, step.marked)
+				}
+			}
+		})
 	}
 }

@@ -2,6 +2,8 @@ package terminal
 
 import (
 	"bytes"
+	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"testing"
@@ -64,9 +66,8 @@ func newDamageTestRenderer(t *testing.T, rows ...*glyphRow) *Renderer {
 	return r
 }
 
-// TestTakeDamage pins the contract the name promises. A vacated region is
-// reported once and then forgotten, because nothing will repaint it. A visible
-// renderable keeps reporting until it paints.
+// TestTakeDamage pins the contract the name promises: a change is reported
+// once, for the frame that takes it, and leaves nothing behind.
 func TestTakeDamage(t *testing.T) {
 	t.Run("a vacated region is taken once", func(t *testing.T) {
 		b := newGlyphRow("b", 'b', 39, 2)
@@ -86,7 +87,7 @@ func TestTakeDamage(t *testing.T) {
 		}
 	})
 
-	t.Run("an unpainted renderable keeps its damage", func(t *testing.T) {
+	t.Run("a change is taken once, painted or not", func(t *testing.T) {
 		b := newGlyphRow("b", 'b', 39, 2)
 		r := newDamageTestRenderer(t, newGlyphRow("a", 'a', 39, 2), b)
 
@@ -94,12 +95,14 @@ func TestTakeDamage(t *testing.T) {
 		r.root.PrepareLayout(0)
 		r.root.SyncPositions(0)
 
-		first := r.root.TakeDamage()
-		if first.IsEmpty() {
+		if r.root.TakeDamage().IsEmpty() {
 			t.Fatal("expected the changed row to be damaged")
 		}
-		if got := r.root.TakeDamage(); got != first {
-			t.Errorf("damage is %+v, want %+v until it paints", got, first)
+		if got := r.root.TakeDamage(); !got.IsEmpty() {
+			t.Errorf("second call reports %+v, want nothing left to take", got)
+		}
+		if b.IsDirty() {
+			t.Error("the row is still marked changed")
 		}
 	})
 }
@@ -161,8 +164,7 @@ func TestInlineDamage_DetachedSubtreeErases(t *testing.T) {
 }
 
 // newClippedBoxRenderer builds a four-row scroll container holding ten rows, so
-// rows two onward are clipped away. Clipped rows never paint, so they stay
-// dirty and report their region for as long as the scene lives.
+// rows two onward are clipped away and never paint.
 func newClippedBoxRenderer(t *testing.T) (*Renderer, []*glyphRow) {
 	t.Helper()
 
@@ -184,8 +186,7 @@ func newClippedBoxRenderer(t *testing.T) (*Renderer, []*glyphRow) {
 }
 
 // TestInlineDamage_ScissoredContentSettles covers an idle frame over clipped
-// content. The clipped rows stay dirty forever, so a frame that consulted them
-// would never settle.
+// content, which settles although nothing paints it.
 func TestInlineDamage_ScissoredContentSettles(t *testing.T) {
 	r, _ := newClippedBoxRenderer(t)
 
@@ -866,6 +867,62 @@ func TestInlineDamage_HiddenRowLeavesItsSiblingsUnvisited(t *testing.T) {
 	}
 }
 
+// TestInlineDamage_EmptiedRowSettles covers a visible row that shrinks to no
+// height, which nothing paints from then on. Were it to stay changed, every
+// later frame would repaint from it down to whatever did change.
+func TestInlineDamage_EmptiedRowSettles(t *testing.T) {
+	emptied := newGlyphRow("emptied", 'e', 39, 2)
+	last := newGlyphRow("last", 'l', 39, 1)
+	r := newDamageTestRenderer(t, emptied, newGlyphRow("tall", 't', 39, 6), last)
+
+	emptied.LayoutNode().Height = layout.Points(0)
+	emptied.LayoutNode().MarkDirty()
+	emptied.RequestRender()
+	r.renderInlineFrame()
+	if emptied.IsDirty() {
+		t.Error("the emptied row stays dirty, which keeps it from being committed")
+	}
+
+	last.setGlyph('z')
+	r.renderInlineFrame()
+
+	if got, want := r.inlineDamaged, last.Rect(); got != want {
+		t.Errorf("a change to the last row damaged %v, want its own %v", got, want)
+	}
+	if got, want := frameText(r.nextBuffer), "ttttttz"; got != want {
+		t.Errorf("frame is %q, want %q", got, want)
+	}
+}
+
+// TestInlineDamage_GrownClipShowsWhatItHid covers a clipping container that
+// grows over rows two levels down, which it hid and which did not change.
+func TestInlineDamage_GrownClipShowsWhatItHid(t *testing.T) {
+	inner := render.NewBaseRenderable(render.WithID("inner"))
+	inner.LayoutNode().FlexDirection = layout.DirectionColumn
+	inner.LayoutNode().FlexShrink = 0
+	for _, glyph := range "abc" {
+		group := render.NewBaseRenderable(render.WithID("group-" + string(glyph)))
+		group.Add(newGlyphRow(string(glyph), glyph, 39, 1))
+		inner.Add(group)
+	}
+	clip := render.NewBaseRenderable(render.WithID("clip"), render.WithHeight(layout.Points(1)))
+	clip.LayoutNode().Overflow = layout.OverflowHidden
+	clip.LayoutNode().FlexDirection = layout.DirectionColumn
+	clip.Add(inner)
+	r, _ := newInlineTestRenderer()
+	r.root.Add(clip)
+	r.renderInlineFrame()
+
+	clip.LayoutNode().Height = layout.Points(3)
+	clip.LayoutNode().MarkDirty()
+	clip.RequestRender()
+	r.renderInlineFrame()
+
+	if got, want := frameText(r.nextBuffer), "abc"; got != want {
+		t.Errorf("frame is %q, want %q", got, want)
+	}
+}
+
 // TestInlineDamage_ShownAgainDamagesOnlyWhereItIs covers a panel hidden
 // while rows are added above it, as a menu under a transcript is. The region
 // the panel vacated is reported when it hides, and its children's with it,
@@ -918,5 +975,145 @@ func TestInlineDamage_AddedAgainDamagesOnlyWhereItIs(t *testing.T) {
 	}
 	if got := r.inlineDamaged.Y; got != panel.Y() {
 		t.Errorf("damage starts at row %d, want the panel's row %d", got, panel.Y())
+	}
+}
+
+// randomScene is a scene of nested rows that change at random. Two scenes built
+// and changed from the same seed are the same scene.
+type randomScene struct {
+	root *RootRenderable
+	rng  *rand.Rand
+	rows []*glyphRow
+	last *glyphRow // The row of the root under all the others.
+}
+
+// newRandomScene fills root with random rows.
+func newRandomScene(root *RootRenderable, seed uint64) *randomScene {
+	s := &randomScene{root: root, rng: rand.New(rand.NewPCG(seed, 0))}
+	for range 6 {
+		root.Add(s.newRow(0))
+	}
+	s.last = newGlyphRow("last", '-', 39, 1)
+	root.Add(s.last)
+	return s
+}
+
+// newRow returns a row of one glyph, a column as tall as the rows in it, or a
+// column two rows tall that clips and scrolls them.
+func (s *randomScene) newRow(depth int) *glyphRow {
+	i := len(s.rows)
+	row := newGlyphRow(fmt.Sprint("row", i), rune('a'+i%26), 39, 1+s.rng.IntN(3))
+	s.rows = append(s.rows, row)
+	n := row.LayoutNode()
+	n.FlexShrink = 0
+	if depth == 3 || s.rng.IntN(3) == 0 {
+		return row
+	}
+
+	n.FlexDirection = layout.DirectionColumn
+	n.Height = layout.Auto()
+	if s.rng.IntN(3) == 0 {
+		n.Height, n.Overflow = layout.Points(2), layout.OverflowScroll
+	}
+	for range 1 + s.rng.IntN(3) {
+		row.Add(s.newRow(depth + 1))
+	}
+	return row
+}
+
+// change changes a random row in a random way, and says how. A change that does
+// not apply to the row repaints it instead.
+func (s *randomScene) change() string {
+	row := s.rows[s.rng.IntN(len(s.rows))]
+	on, size := s.rng.IntN(2) == 0, s.rng.IntN(4)
+	n, parent := row.LayoutNode(), row.Parent()
+	scrolls := n.Overflow == layout.OverflowScroll
+
+	switch kind := s.rng.IntN(7); {
+	case kind == 0:
+		row.SetGone(on)
+		return fmt.Sprintf("%s gone %v", row.ID(), on)
+	case kind == 1:
+		row.SetVisible(on)
+		return fmt.Sprintf("%s visible %v", row.ID(), on)
+	case kind == 2:
+		parent.Remove(row.ID())
+		parent.Add(row, 0)
+		return fmt.Sprintf("%s moved first", row.ID())
+	case kind == 3 && scrolls:
+		row.SetTranslateY(-size)
+		return fmt.Sprintf("%s scrolled %d", row.ID(), size)
+	case kind == 4 && (scrolls || row.ChildrenCount() == 0):
+		n.Height = layout.Points(size)
+		n.MarkDirty()
+		row.RequestRender()
+		return fmt.Sprintf("%s height %d", row.ID(), size)
+	case kind == 5 && parent == s.root.BaseRenderable:
+		// Up to two rows over the row above, or out of the top of the frame.
+		n.MarginTop = layout.Points(size - 2)
+		n.MarkDirty()
+		row.RequestRender()
+		return fmt.Sprintf("%s margin %d", row.ID(), size-2)
+	}
+	row.setGlyph(rune('A' + s.rng.IntN(26)))
+	return fmt.Sprintf("%s repainted", row.ID())
+}
+
+// stillChanged returns the first renderable from node down that counts as
+// changed, or nil. It leaves out what is under a renderable out of view, which
+// is painted once that one is in view again.
+func stillChanged(node render.Renderable, clip *buffer.Rect) render.Renderable {
+	if changedBelow(node) || !node.Damage().IsEmpty() {
+		return node
+	}
+	if !inView(node, clip) {
+		return nil
+	}
+	if rect, clips := clipRect(node); clips {
+		clip = &rect
+	}
+	for _, child := range node.ChildrenRaw() {
+		if changed := stillChanged(child, clip); changed != nil {
+			return changed
+		}
+	}
+	return nil
+}
+
+// TestInlineDamage_RandomChanges checks, over random changes to random scenes,
+// what repainting only the damage rests on: the frame matches the scene drawn in
+// full, and leaves nothing changed, whatever drawing skipped, so that the next
+// change repaints what it changed and no more.
+func TestInlineDamage_RandomChanges(t *testing.T) {
+	for seed := range uint64(300) {
+		r, _ := newInlineTestRenderer()
+		s := newRandomScene(r.root, seed)
+		r.renderInlineFrame()
+		// The same scene, which every frame draws in full.
+		full := newRandomScene(NewRootRenderable(r.root.Width(), r.root.Height()), seed)
+
+		var changes []string
+		for step := range 12 {
+			changes = append(changes, s.change())
+			full.change()
+			r.renderInlineFrame()
+
+			frame := buffer.New(r.nextBuffer.Width(), r.nextBuffer.Height())
+			full.root.Render(frame, 0)
+			if got, want := frameText(r.nextBuffer), frameText(frame); got != want {
+				t.Fatalf("seed %d, %q: frame is %q, want %q", seed, changes, got, want)
+			}
+			if row := stillChanged(r.root.BaseRenderable, nil); row != nil {
+				t.Fatalf("seed %d, %q: %s still counts as changed", seed, changes, row.ID())
+			}
+
+			digit := rune('0' + step%10)
+			s.last.setGlyph(digit)
+			full.last.setGlyph(digit)
+			r.renderInlineFrame()
+			if got, want := r.inlineDamaged, s.last.Rect(); got != want {
+				t.Fatalf("seed %d, %q: a change to the last row damaged %v, want %v", seed, changes, got, want)
+			}
+		}
 	}
 }

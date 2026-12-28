@@ -368,8 +368,8 @@ func TestBaseRenderable_ChildDirtyOnAdd(t *testing.T) {
 	parent := NewBaseRenderable(WithID("parent"))
 	parent.SetBounds(0, 0, 10, 20)
 	grandparent.Add(parent)
-	grandparent.dirty = false
-	parent.dirty = false
+	grandparent.Settle(true)
+	parent.Settle(true)
 
 	child := NewBaseRenderable(WithID("child"))
 	child.SetBounds(0, 18, 10, 2)
@@ -398,10 +398,8 @@ func TestBaseRenderable_MarkDirtyStopsAtAMarkedAncestor(t *testing.T) {
 	root.Add(mid)
 	mid.Add(leaf)
 
-	root.ClearChildDirty()
-	mid.MarkChildDirty()
-	root.ClearChildDirty()
-	leaf.dirty = false
+	root.Settle(true) // Leaves the record on mid alone.
+	leaf.Settle(true)
 
 	leaf.MarkDirty()
 
@@ -424,8 +422,7 @@ func TestBaseRenderable_DirtyOnRemove(t *testing.T) {
 	child := NewBaseRenderable(WithID("child"))
 	child.SetBounds(0, 18, 10, 2)
 	parent.Add(child)
-	parent.paintRect = parent.Rect()
-	parent.dirty = false
+	parent.Settle(true)
 
 	parent.Remove("child")
 
@@ -439,7 +436,7 @@ func TestBaseRenderable_DirtyOnRemove(t *testing.T) {
 
 func TestBaseRenderable_RequestRender(t *testing.T) {
 	r := NewBaseRenderable()
-	r.dirty = false
+	r.Settle(true)
 
 	m := &mockHost{}
 	r.SetHost(m)
@@ -456,7 +453,7 @@ func TestBaseRenderable_RequestRender(t *testing.T) {
 
 func TestBaseRenderable_SetVisible(t *testing.T) {
 	r := NewBaseRenderable()
-	r.dirty = false
+	r.Settle(true)
 
 	r.SetVisible(false)
 
