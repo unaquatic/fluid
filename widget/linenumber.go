@@ -99,8 +99,8 @@ type LineNumber struct {
 	maxBeforeWidth int
 	maxAfterWidth  int
 
-	// drawn is the state of the target the gutter last drew, which the
-	// target can change without the gutter, as by scrolling.
+	// drawn is the state of the target the last frame shows, which the target
+	// can change without the gutter, as by scrolling.
 	drawn targetState
 	// measuredWidth is the width the gutter reported when the layout last
 	// measured it, or -1 when the layout never has, as when options set both
@@ -172,11 +172,8 @@ func (ln *LineNumber) targetState() targetState {
 }
 
 // targetChanged reports whether the target changed what the gutter shows
-// since it last drew, as by scrolling or moving its cursor. A gutter with no
-// area shows nothing, and never draws, so its target cannot change it.
-func (ln *LineNumber) targetChanged() bool {
-	return ln.Width() > 0 && ln.Height() > 0 && ln.targetState() != ln.drawn
-}
+// since the last frame, as by scrolling or moving its cursor.
+func (ln *LineNumber) targetChanged() bool { return ln.targetState() != ln.drawn }
 
 // remeasure lays the gutter out again when the width of its numbers no
 // longer matches the width the layout measured, as when the target's line
@@ -203,13 +200,20 @@ func (ln *LineNumber) IsDirty() bool {
 }
 
 // Damage returns the region to repaint, which covers the gutter when its
-// target changed what the gutter shows since it last drew.
+// target changed what the gutter shows since the last frame.
 func (ln *LineNumber) Damage() buffer.Rect {
 	d := ln.BaseRenderable.Damage()
 	if ln.Visible() && !ln.IsDestroyed() && ln.targetChanged() {
 		d = d.Union(ln.Rect())
 	}
 	return d
+}
+
+// Settle leaves the gutter unchanged, as BaseRenderable.Settle does, until its
+// target next changes what it shows.
+func (ln *LineNumber) Settle(shown bool) {
+	ln.drawn = ln.targetState()
+	ln.BaseRenderable.Settle(shown)
 }
 
 // SetTarget changes the widget that supplies line, scroll, and cursor data.
@@ -325,8 +329,6 @@ func (ln *LineNumber) ComputedWidth() int {
 
 // RenderSelf draws the line numbers and per-line content backgrounds.
 func (ln *LineNumber) RenderSelf(buf *buffer.Buffer, deltaTime time.Duration) {
-	ln.drawn = ln.targetState()
-
 	// The target changes its line count without the gutter, so only drawing
 	// finds the width it needs. The next frame lays the gutter out at it.
 	if ln.remeasure() {

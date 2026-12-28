@@ -65,15 +65,15 @@ type Renderable interface {
 	// MarkChildDirty records that a descendant changed, so scene traversal
 	// descends here. It adds no damage of its own.
 	MarkChildDirty()
-	// ClearChildDirty forgets the record once traversal has used it.
-	ClearChildDirty()
 	// Damage returns the region the renderable must repaint, or an empty
 	// rectangle when it is unchanged.
 	Damage() buffer.Rect
-	// ClearDamage forgets a vacated region once it has been repainted.
-	ClearDamage()
-	// ForgetPaint forgets the regions the renderable and its descendants last
-	// painted. Call it once something else repaints that region.
+	// Settle leaves the renderable unchanged: the frame about to be drawn shows
+	// it as it is now, or shows nothing of it. Scene traversal calls it once it
+	// has taken the renderable's damage.
+	Settle(shown bool)
+	// ForgetPaint forgets the regions the last frame shows the renderable and its
+	// descendants in. Call it once something else repaints that region.
 	ForgetPaint()
 	// Rect returns the renderable's resolved geometry, which bounds everywhere
 	// the renderable and its descendants paint.

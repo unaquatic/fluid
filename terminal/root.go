@@ -112,19 +112,23 @@ func (r *RootRenderable) PrepareLayout(deltaTime time.Duration) FrameStats {
 // into hidden or destroyed renderables, or below a renderable that a clipping
 // container hides.
 func (r *RootRenderable) SyncPositions(deltaTime time.Duration) FrameStats {
+	return r.syncPositions(deltaTime, false)
+}
+
+// syncPositions does what SyncPositions does, but skips no unchanged subtree
+// when all is set.
+func (r *RootRenderable) syncPositions(deltaTime time.Duration, all bool) FrameStats {
 	t0 := time.Now()
 	nodeCount := 0
-	r.syncPositionsRecursive(r.BaseRenderable, deltaTime, 0, 0, &nodeCount)
+	r.syncPositionsWithClip(r.BaseRenderable, deltaTime, 0, 0, nil, all, &nodeCount)
 	return FrameStats{Sync: time.Since(t0), NodeCount: nodeCount}
 }
 
 // TakeDamage returns the region of the scene that changed since the last frame,
 // or an empty rectangle when nothing did. Call it after SyncPositions.
 //
-// It consumes the regions that nothing will repaint. A hidden or destroyed
-// renderable never paints again, so the region it vacated is reported once and
-// then forgotten. A visible renderable keeps reporting until it paints, which
-// is what clears it.
+// It leaves the scene unchanged, so each change is reported once. The caller
+// must draw the whole region, or the changes in it never show.
 func (r *RootRenderable) TakeDamage() buffer.Rect {
 	var damage buffer.Rect
 	r.collectDamage(r.BaseRenderable, nil, &damage)
@@ -141,21 +145,21 @@ func (r *RootRenderable) ResetDamage() {
 // collectDamage accumulates the damage of node's subtree.
 //
 // A clipping container bounds the damage of everything inside it, because
-// nothing inside can reach a cell the container clips away. Without that bound
-// a node scissored out of view never paints, so its geometry never matches its
-// last paint and it reports damage on every frame forever.
+// nothing inside can reach a cell the container clips away.
+//
+// It settles each node it visits, so nothing is left changed for the next
+// frame. A node this frame does not show already carries what its descendants
+// left behind, so it is not descended into.
 func (r *RootRenderable) collectDamage(node render.Renderable, scissor *buffer.Rect, damage *buffer.Rect) {
 	nodeDamage := node.Damage()
 	if scissor != nil {
 		nodeDamage = nodeDamage.Intersect(*scissor)
 	}
 	*damage = damage.Union(nodeDamage)
-	node.ClearDamage()
-	node.ClearChildDirty()
 
-	// A hidden or destroyed subtree reports everything it covered, so its root
-	// already carries what its descendants left behind.
-	if node.IsDestroyed() || !node.Visible() {
+	shown := inView(node, scissor)
+	node.Settle(shown)
+	if !shown {
 		return
 	}
 
@@ -202,8 +206,12 @@ func stacksFromStart(n *layout.Node) bool {
 
 // executeRender synchronizes positions from prepared layout, builds commands,
 // and executes them into buf. Call it after PrepareLayout.
+//
+// It draws the complete scene, so it visits every renderable in view, changed
+// or not, and leaves no damage for the next frame.
 func (r *RootRenderable) executeRender(buf *buffer.Buffer, deltaTime time.Duration) FrameStats {
-	sync := r.SyncPositions(deltaTime)
+	sync := r.syncPositions(deltaTime, true)
+	r.ResetDamage()
 	stats := r.Draw(buf, deltaTime, buffer.Rect{})
 	stats.Sync = sync.Sync
 	stats.NodeCount = sync.NodeCount
@@ -271,22 +279,17 @@ func (r *RootRenderable) Draw(buf *buffer.Buffer, deltaTime time.Duration, damag
 	}
 }
 
-// syncPositionsRecursive synchronizes a laid-out subtree and runs post-layout
-// hooks in pre-order.
+// syncPositionsWithClip resolves the geometry of node and every descendant it
+// reached, and runs post-layout hooks in pre-order. It does not descend into a
+// hidden or destroyed subtree, which paints nothing, nor, unless all is set,
+// into an unchanged one.
 //
 // Each node receives inherited translation without its own translation. After
 // OnPostLayout, the node's current translation is added for descendants.
-func (r *RootRenderable) syncPositionsRecursive(node render.Renderable, deltaTime time.Duration, parentTX, parentTY int, nodeCount *int) {
-	r.syncPositionsWithClip(node, deltaTime, parentTX, parentTY, nil, nodeCount)
-}
-
-// syncPositionsWithClip resolves the geometry of node and every descendant it
-// reached. A hidden or destroyed subtree paints nothing and is not descended
-// into.
 //
 // A subtree the clip culls is not descended into either. Every pass culls on
 // the same cullRect, so the command pass discards that subtree too.
-func (r *RootRenderable) syncPositionsWithClip(node render.Renderable, deltaTime time.Duration, parentTX, parentTY int, clip *buffer.Rect, nodeCount *int) {
+func (r *RootRenderable) syncPositionsWithClip(node render.Renderable, deltaTime time.Duration, parentTX, parentTY int, clip *buffer.Rect, all bool, nodeCount *int) {
 	if node.IsDestroyed() || !node.Visible() {
 		// Showing it again marks it for repainting, which resolves it anew.
 		node.LayoutNode().MarkSynced()
@@ -325,13 +328,15 @@ func (r *RootRenderable) syncPositionsWithClip(node render.Renderable, deltaTime
 	childTX := parentTX + node.TranslateX() + node.StickyOffsetX()
 	childTY := parentTY + node.TranslateY() + node.StickyOffsetY()
 
-	// A clipping container supplies the child culling rectangle.
+	// A clipping container supplies the child culling rectangle. One that moved
+	// or resized may bring any descendant into view, changed or not.
 	childClip := clip
 	if rect, clips := clipRect(node); clips {
 		childClip = &rect
+		all = all || moved
 	}
 
-	stacked := !moved && stacksFromStart(node.LayoutNode())
+	stacked := !all && !moved && stacksFromStart(node.LayoutNode())
 	for _, child := range node.ChildrenRaw() {
 		// A clean child of a container that stayed put holds the geometry of
 		// the previous frame, and so does its subtree, unless layout touched
@@ -340,7 +345,7 @@ func (r *RootRenderable) syncPositionsWithClip(node render.Renderable, deltaTime
 			continue
 		}
 		stacked = false
-		r.syncPositionsWithClip(child, deltaTime, childTX, childTY, childClip, nodeCount)
+		r.syncPositionsWithClip(child, deltaTime, childTX, childTY, childClip, all, nodeCount)
 	}
 }
 
@@ -352,8 +357,7 @@ func (r *RootRenderable) CalculateLayout() {
 // updateLayout synchronizes positions, runs post-layout hooks with zero delta,
 // and returns render commands without executing them.
 func (r *RootRenderable) updateLayout() []drawCommand {
-	nodeCount := 0
-	r.syncPositionsRecursive(r.BaseRenderable, 0, 0, 0, &nodeCount)
+	r.syncPositions(0, true)
 	var commands []drawCommand
 	r.collectRenderCommands(r.BaseRenderable, &commands)
 	return commands
@@ -373,6 +377,13 @@ func clipRect(node render.Renderable) (buffer.Rect, bool) {
 		return node.Rect(), true
 	}
 	return buffer.Rect{}, false
+}
+
+// inView reports whether a frame shows any of node, given the clip of the
+// containers around it, which may be nil. It shows nothing of the subtree of a
+// node that is not in view.
+func inView(node render.Renderable, clip *buffer.Rect) bool {
+	return !node.IsDestroyed() && node.Visible() && !excludes(clip, node.Rect())
 }
 
 // excludes reports whether rect lies entirely outside clip. A nil clip excludes
@@ -401,12 +412,7 @@ func (r *RootRenderable) collectRenderCommands(node render.Renderable, commands 
 // damage is fixed for the frame. A subtree paints inside its root, so a node
 // outside the damage encloses nothing inside it and is culled whole too.
 func (r *RootRenderable) collectRenderCommandsWithScissor(node render.Renderable, commands *[]drawCommand, scissor, damage *buffer.Rect) {
-	if node.IsDestroyed() || !node.Visible() {
-		return
-	}
-
-	// Cull a complete subtree when its root lies outside the active scissor.
-	if excludes(scissor, node.Rect()) {
+	if !inView(node, scissor) {
 		return
 	}
 

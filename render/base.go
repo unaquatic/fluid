@@ -206,7 +206,8 @@ type BaseRenderable struct {
 	// Resolved geometry copied from layout traversal.
 	x, y, width, height   int
 	prevWidth, prevHeight int         // The dimensions used to detect resize callbacks.
-	paintRect             buffer.Rect // The region covered by the most recent paint.
+	inFrame               bool        // Reports whether the last frame shows b.
+	frameRect             buffer.Rect // The region the last frame shows b in.
 
 	// Configuration and state.
 	focusable  bool
@@ -511,42 +512,48 @@ func (b *BaseRenderable) Rect() buffer.Rect {
 // unchanged. A renderable that moved or resized damages both the region it
 // occupied and the region it now occupies.
 //
-// A hidden or destroyed renderable damages the region it last painted, which
+// A hidden or destroyed renderable damages the region it was shown in, which
 // encloses its descendants because a subtree paints inside its root. A detached
 // one is beyond the reach of traversal, and its parent encloses it too.
 func (b *BaseRenderable) Damage() buffer.Rect {
 	switch {
 	case b.destroyed, !b.Visible():
-		return b.paintRect
+		return b.frameRect
 	case b.dirty:
-		return b.paintRect.Union(b.Rect())
+		return b.frameRect.Union(b.Rect())
 	default:
 		return buffer.Rect{}
 	}
 }
 
-// ClearDamage forgets the region b vacated, once that region has been
-// repainted. Painting clears the damage of a visible renderable, but a hidden
-// one is never painted again, so it is clean from then on: otherwise it would
-// stay dirty for as long as it is hidden, and scene traversal, which skips
-// only the clean children before the first changed one, would visit every
-// sibling after it on every frame. Showing it again marks it dirty.
-func (b *BaseRenderable) ClearDamage() {
-	if b.destroyed || !b.Visible() {
+// Settle leaves b unchanged: the frame about to be drawn shows b as it is now
+// or, when shown is false, shows nothing of b and its descendants, as when b is
+// hidden or clipped away.
+//
+// Scene traversal settles every renderable whose damage it takes, before it
+// draws the frame. Drawing settles nothing, because it skips a renderable that
+// has nothing to paint, which would then stay damaged on every later frame.
+func (b *BaseRenderable) Settle(shown bool) {
+	if shown {
+		b.inFrame, b.frameRect = true, b.Rect()
+	} else {
 		b.ForgetPaint()
-		b.dirty = false
 	}
+	b.dirty, b.childDirty = false, false
 }
 
-// ForgetPaint forgets the regions b and its descendants last painted. Call it
-// once something else repaints that region, as when b is hidden or removed,
-// so that a descendant shown again damages only where it is then, not also
-// where it painted before, such as rows of a transcript far above it.
+// ForgetPaint forgets the regions the last frame shows b and its descendants
+// in. Call it once something else repaints that region, as when b is hidden or
+// removed, so that a descendant shown again damages only where it is then, not
+// also where it was before, such as rows of a transcript far above it.
+//
+// It also marks them for repainting, so that traversal visits each of them once
+// b is shown again.
 func (b *BaseRenderable) ForgetPaint() {
-	if b.paintRect == (buffer.Rect{}) {
-		return // Nothing under b has painted since it last forgot.
+	if !b.inFrame {
+		return // The frame shows nothing under b either.
 	}
-	b.paintRect = buffer.Rect{}
+	b.inFrame, b.frameRect, b.dirty = false, buffer.Rect{}, true
 	for _, c := range b.children {
 		c.ForgetPaint()
 	}
@@ -585,9 +592,6 @@ func (b *BaseRenderable) MarkChildDirty() {
 	}
 }
 
-// ClearChildDirty forgets the record once scene traversal has used it.
-func (b *BaseRenderable) ClearChildDirty() { b.childDirty = false }
-
 // IsDestroyed reports whether Destroy was called.
 func (b *BaseRenderable) IsDestroyed() bool { return b.destroyed }
 
@@ -620,23 +624,55 @@ func (b *BaseRenderable) TranslateX() int { return b.translateX }
 // TranslateY returns the vertical offset inherited by descendants.
 func (b *BaseRenderable) TranslateY() int { return b.translateY }
 
-// SetTranslateX sets the horizontal offset inherited by descendants.
-func (b *BaseRenderable) SetTranslateX(x int) { b.translateX = x }
+// SetTranslateX sets the horizontal offset inherited by descendants. A new
+// offset moves the children, so it marks them for repainting.
+func (b *BaseRenderable) SetTranslateX(x int) {
+	if x != b.translateX {
+		b.translateX = x
+		b.MarkChildrenDirty()
+	}
+}
 
-// SetTranslateY sets the vertical offset inherited by descendants.
-func (b *BaseRenderable) SetTranslateY(y int) { b.translateY = y }
+// SetTranslateY sets the vertical offset inherited by descendants. A new
+// offset moves the children, so it marks them for repainting.
+func (b *BaseRenderable) SetTranslateY(y int) {
+	if y != b.translateY {
+		b.translateY = y
+		b.MarkChildrenDirty()
+	}
+}
+
+// MarkChildrenDirty marks the direct children of b for repainting. Traversal
+// follows a child that moved to its descendants.
+func (b *BaseRenderable) MarkChildrenDirty() {
+	for _, child := range b.children {
+		child.MarkDirty()
+	}
+}
 
 // StickyOffsetX returns b's horizontal sticky offset.
 func (b *BaseRenderable) StickyOffsetX() int { return b.stickyOffsetX }
 
-// SetStickyOffsetX sets b's horizontal sticky offset.
-func (b *BaseRenderable) SetStickyOffsetX(x int) { b.stickyOffsetX = x }
+// SetStickyOffsetX sets b's horizontal sticky offset. A new offset moves b, so
+// it marks b for repainting.
+func (b *BaseRenderable) SetStickyOffsetX(x int) {
+	if x != b.stickyOffsetX {
+		b.stickyOffsetX = x
+		b.MarkDirty()
+	}
+}
 
 // StickyOffsetY returns b's vertical sticky offset.
 func (b *BaseRenderable) StickyOffsetY() int { return b.stickyOffsetY }
 
-// SetStickyOffsetY sets b's vertical sticky offset.
-func (b *BaseRenderable) SetStickyOffsetY(y int) { b.stickyOffsetY = y }
+// SetStickyOffsetY sets b's vertical sticky offset. A new offset moves b, so it
+// marks b for repainting.
+func (b *BaseRenderable) SetStickyOffsetY(y int) {
+	if y != b.stickyOffsetY {
+		b.stickyOffsetY = y
+		b.MarkDirty()
+	}
+}
 
 // UpdateFromLayout copies b's absolute flexbox geometry and applies b's own
 // translation and sticky offset.
@@ -658,10 +694,10 @@ func (b *BaseRenderable) UpdateFromLayoutWithOffset(offsetX, offsetY int) {
 	b.width = computed.Width
 	b.height = computed.Height
 
-	// Geometry that no longer matches the last paint leaves stale cells behind,
+	// Geometry that no longer matches the last frame leaves stale cells behind,
 	// so both the old and the new region need repainting. The mark reaches the
 	// ancestors so the damage pass, which runs next, descends to b.
-	if b.Rect() != b.paintRect {
+	if !b.inFrame || b.Rect() != b.frameRect {
 		b.MarkDirty()
 	}
 
@@ -682,7 +718,8 @@ func (b *BaseRenderable) UpdateFromLayoutWithOffset(offsetX, offsetY int) {
 }
 
 // Render draws b's content and registers its hit-test region. Scene traversal
-// renders children separately.
+// renders children separately. A repaint requested while b draws is for the
+// next frame.
 func (b *BaseRenderable) Render(buf *buffer.Buffer, deltaTime time.Duration) {
 	if !b.Visible() {
 		return
@@ -692,9 +729,6 @@ func (b *BaseRenderable) Render(buf *buffer.Buffer, deltaTime time.Duration) {
 
 	// Only visible renderables register hit-test regions.
 	b.host.AddToHitGrid(b.x, b.y, b.width, b.height, b.num)
-
-	b.paintRect = b.Rect()
-	b.dirty = false
 }
 
 // renderContent runs the before hook, concrete RenderSelf implementation, and
