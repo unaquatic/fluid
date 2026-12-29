@@ -447,6 +447,23 @@ func (t *Backend) SetProgress(active bool) {
 	}
 }
 
+// BeginSync has the terminal hold back what it shows until EndSync, where it
+// supports synchronized output. Others ignore it.
+func (t *Backend) BeginSync() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.writeRaw(inlineBeginSync)
+}
+
+// EndSync has the terminal show the output written since BeginSync at once.
+func (t *Backend) EndSync() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.writeRaw(inlineEndSync)
+}
+
 // Clear clears the terminal screen.
 func (t *Backend) Clear() {
 	t.mu.Lock()
