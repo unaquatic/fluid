@@ -704,6 +704,12 @@ func (r *Renderer) renderFrame() {
 
 	// The first frame and resized frames require a complete repaint.
 	tFlush0 := time.Now()
+
+	// The terminal shows the cells and the cursor of a frame together, rather
+	// than the part of them it has read when it repaints.
+	r.backend.BeginSync()
+	defer r.backend.EndSync()
+
 	if r.invalidated {
 		// Clear stale alternate-screen cells before a complete repaint.
 		if !r.config.InlineMode {

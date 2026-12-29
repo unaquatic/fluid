@@ -310,6 +310,49 @@ func TestRenderer_RenderFrame(t *testing.T) {
 	}
 }
 
+// TestRenderer_FullscreenFrameSynchronized verifies that a fullscreen frame,
+// with its clear and its cursor, reaches the terminal as one synchronized
+// update, so that a repaint partway through it shows no torn frame.
+func TestRenderer_FullscreenFrameSynchronized(t *testing.T) {
+	r, out := setupRenderer(10, 3)
+	char := 'A'
+	child := render.NewBaseRenderable(render.WithID("child"))
+	child.RenderBeforeHook = func(buf *buffer.Buffer, dt time.Duration) {
+		buf.SetCell(0, 0, char, style.ColorWhite, style.ColorBlack, 0)
+	}
+	r.root.Add(child)
+	r.SetCursorPosition(4, 2, true)
+
+	const cursor = "\x1b[3;5H\x1b[?25h"
+	tests := []struct {
+		name        string
+		invalidated bool
+		char        rune
+		want        []string
+	}{
+		{"full", true, 'A', []string{"\x1b[2J", "A", cursor}},
+		{"diff", false, 'B', []string{"B", cursor}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out.Reset()
+			r.invalidated, char = tt.invalidated, tt.char
+			r.renderFrame()
+
+			frame, begun := strings.CutPrefix(out.String(), "\x1b[?2026h")
+			frame, ended := strings.CutSuffix(frame, "\x1b[?2026l")
+			if !begun || !ended || strings.Contains(frame, "\x1b[?2026") {
+				t.Fatalf("frame is not one synchronized update: %q", out.String())
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(frame, want) {
+					t.Errorf("synchronized update lacks %q: %q", want, frame)
+				}
+			}
+		})
+	}
+}
+
 func TestRenderer_SetBackgroundColor(t *testing.T) {
 	r := newInputTestRenderer()
 
